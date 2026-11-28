@@ -6,12 +6,12 @@ from pathlib import Path
 from datetime import datetime
 from urllib.parse import urlparse, quote
 import requests
-from PySide6.QtCore import QEvent, Qt, QByteArray, QObject, Signal, QRunnable, QThreadPool, QAbstractTableModel, QModelIndex, QSize, QTimer, QPoint, QRect
+from PySide6.QtCore import QEvent, Qt, QByteArray, QObject, Signal, QRunnable, QThreadPool, QAbstractTableModel, QModelIndex, QSize, QTimer, QPoint, QRect, QVariantAnimation, QPropertyAnimation, QEasingCurve
 from PySide6.QtGui import QPixmap, QIcon, QPainter, QColor, QFont, QIntValidator, QDesktopServices, QPageSize, QTextDocument, QPen, QImage
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QLineEdit,
     QStackedWidget, QSplitter, QTableView, QHeaderView, QMessageBox, QDialog, QDialogButtonBox, QSpinBox, QScrollArea,
     QGridLayout, QComboBox, QFrame, QFileDialog, QTabWidget, QCheckBox, QMenu, QSizePolicy, QFormLayout, QGroupBox,
-    QAbstractItemView, QSlider, QInputDialog, QProgressBar, QStyledItemDelegate, QStyle, QScroller, QScrollerProperties, QAbstractScrollArea)
+    QAbstractItemView, QSlider, QInputDialog, QProgressBar, QStyledItemDelegate, QStyle, QScroller, QScrollerProperties, QAbstractScrollArea, QGraphicsOpacityEffect)
 from PySide6.QtPrintSupport import QPrinter, QPrintDialog
 from PySide6.QtSvg import QSvgRenderer
 from features21 import Features21
@@ -133,6 +133,20 @@ def sort_inventory_parts(parts, mode):
                                             part_size_key(p), str(p['part_num'])))
     # Keep original relative ordering within each of the two groups.
     return sorted(parts, key=lambda p: bool(p['spare']))
+
+
+def inventory_page_capacity(mode, columns, base=36):
+    """Fill complete card rows when paginating a card/booklet inventory.
+
+    A 36-item page with five columns leaves four empty slots even though more
+    pieces are available. Round the page capacity up to a complete row; the
+    table view keeps its original fixed page size.
+    """
+    if mode == 'Таблица':
+        return max(1, int(base))
+    columns = max(1, int(columns))
+    base = max(1, int(base))
+    return ((base + columns - 1) // columns) * columns
 
 
 CSS = """
@@ -796,7 +810,7 @@ class MissingSourcesDelegate(QStyledItemDelegate):
         painter.setClipRect(rect.adjusted(3, 2, -3, -2))
         if not entries:
             painter.setPen(QColor('#80909F'))
-            painter.drawText(rect.adjusted(12, 0, -8, 0), Qt.AlignVCenter, 'Няма данни')
+            painter.drawText(rect.adjusted(12, 0, -8, 0), Qt.AlignVCenter, 'Няма липса в проверените комплекти')
             painter.restore()
             return
         columns = self.columns(rect.width())
@@ -859,6 +873,8 @@ class PartModel(QAbstractTableModel):
         except (TypeError,ValueError): return False
         p=self.items[idx.row()];self.owner.db.set_owned(p['id'],v);p['owned']=max(0,min(v,p['required']))
         self.dataChanged.emit(self.index(idx.row(),4),self.index(idx.row(),5));self.owner.on_data_changed(refresh_parts=False)
+        if self.owner.state_filter.currentText()=='Само липсващи' and p['owned']>=p['required']:
+            self.owner.animate_completed_part(p['id'])
         return True
 
 class QuantityDialog(QDialog):
@@ -1101,11 +1117,12 @@ class MainWindow(Features21, QMainWindow):
         self._startup_t0 = time.perf_counter()
         super().__init__();self.db=Store();self.api=Api();self.metrics=UsageMetrics(SETTINGS_PATH,PROGRAM_DIR);self.pool=QThreadPool(self);self.pool.setMaxThreadCount(4);self.images=Images(self.pool)
         self.images.updated.connect(self.refresh_pictures)
-        self.current_set=None;self.search_results=[];self.current_parts=[];self.view_mode='Таблица';self.page=0;self.page_size=36
+        self.current_set=None;self.search_results=[];self.current_parts=[];self.view_mode='Таблица';self.page=0;self.page_size=36;self._page_capacity=36;self._page_mode='Таблица'
+        self._render_epoch=0;self._completion_animations=[]
         try:
             shown_version=json.loads((PROGRAM_DIR/'version.json').read_text(encoding='utf8')).get('version','2.0.1')
         except (OSError,ValueError):
-            shown_version='2.1.11'
+            shown_version='2.1.12'
         self.shown_version=shown_version
         self.setWindowTitle('LEGO Collection Manager '+shown_version);self.setWindowIcon(QIcon(str(PROGRAM_DIR / 'collector_icon.ico')));self.resize(1450,900);self.setMinimumSize(840,600)
         self.feature_init();self.build_ui()
@@ -1264,7 +1281,15 @@ class MainWindow(Features21, QMainWindow):
         self.loose_table.setModel(self.loose_model);self.loose_table.doubleClicked.connect(self.loose_details)
         self.loose_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.loose_table.setSelectionMode(QAbstractItemView.SingleSelection)
-        self.format_table(self.loose_table,118);self.loose_table.setItemDelegate(ImageButtonDelegate(self.loose_table,0));self.loose_table.setColumnWidth(0,156);self.loose_table.setColumnWidth(1,250);v.addWidget(self.loose_table)
+        self.format_table(self.loose_table,118);self.loose_table.setItemDelegate(ImageButtonDelegate(self.loose_table,0))
+        self.loose_table.setColumnWidth(0,156);self.loose_table.setColumnWidth(1,250)
+        self.loose_table.setColumnWidth(2,135);self.loose_table.setColumnWidth(3,105)
+        self.loose_table.setColumnWidth(4,365)
+        self.loose_table.horizontalHeader().setSectionResizeMode(4,QHeaderView.Stretch)
+        self.loose_delegate=MissingSourcesDelegate(self.loose_table)
+        self.loose_table.setItemDelegateForColumn(4,self.loose_delegate)
+        self.loose_table.viewport().installEventFilter(self)
+        v.addWidget(self.loose_table)
         v.addWidget(label('Двоен клик за преместване от свободния запас към комплект.',muted=True));self.stack.addWidget(page)
     def make_stats_page(self):
         page=QWidget();v=QVBoxLayout(page);v.addWidget(label('Статистика на колекцията',heading=True))
@@ -1309,7 +1334,7 @@ class MainWindow(Features21, QMainWindow):
         v.addWidget(card2)
         card3,c3=panel_layout()
         c3.addWidget(label('Обновления'))
-        c3.addWidget(label('Версия: '+str(getattr(self,'shown_version','2.1.11')),muted=True))
+        c3.addWidget(label('Версия: '+str(getattr(self,'shown_version','2.1.12')),muted=True))
         c3.addWidget(label('Проверка през GitHub или инсталиране от проверен ZIP архив. Папката data не се подменя.',muted=True))
         updater_row=QHBoxLayout()
         updater_row.addWidget(compact_action(make_button('Провери за обновление',self.launch_updater)))
@@ -1696,7 +1721,8 @@ class MainWindow(Features21, QMainWindow):
         mandatory=[p for p in self.current_parts if not p['spare'] and not p['alternate']]
         owned=sum(p['owned'] for p in mandatory);total=sum(p['required'] for p in mandatory)
         text=(f'Налични: {owned} / {total} · Липсват: {total-owned}' if self.current_set['started'] else 'Проверката още не е започнала.')
-        self.set_progress.setText(text)
+        spares=sum(int(p['required']) for p in self.current_parts if p['spare'] and not p['alternate'])
+        self.set_progress.setText(text+f' · Общо части: {total} · Резервни: {spares}')
         self.render_parts()
     def start_check(self):
         self.db.start(self.current_set['id']);self.load_set_parts();self.on_data_changed(False)
@@ -1728,23 +1754,111 @@ class MainWindow(Features21, QMainWindow):
             self.part_table.setIconSize(QSize(n,n))
         if hasattr(self,'mode') and self.mode.currentText()!='Таблица':self.render_parts()
     def set_view_mode(self,mode):self.view_mode=mode;self.page=0;self.render_parts()
-    def change_page(self,offset):self.page+=offset;self.render_parts()
-    def render_parts(self):
+    def change_page(self,offset):
+        self.page+=offset
+        self.render_parts()
+        # Reset only after an explicit page change, not after a part is checked.
+        self.part_table.verticalScrollBar().setValue(0)
+        self.cards_scroller.verticalScrollBar().setValue(0)
+        self.book_scroller.verticalScrollBar().setValue(0)
+        QTimer.singleShot(0,self.scroll_inventory_to_top)
+    def scroll_inventory_to_top(self):
+        if not hasattr(self,'set_window') or not self.set_window.isVisible():return
+        for scroller in (self.part_table,self.cards_scroller,self.book_scroller):
+            scroller.verticalScrollBar().setValue(0)
+
+    def animate_completed_part(self,part_id,card=None):
+        """A brief completion indication followed by live filtered pagination.
+
+        The database is already committed before this method is called. No full
+        refresh is triggered while the user is still editing the quantity field.
+        """
+        if self.state_filter.currentText()!='Само липсващи':return
+        epoch=self._render_epoch
+        if card is None:
+            # Table rows are not QWidget children; animate the selected row height.
+            row=next((i for i,x in enumerate(self.part_model.items) if x['id']==part_id),None)
+            if row is None:return
+            original_height=self.part_table.rowHeight(row)
+            animation=QVariantAnimation(self)
+            animation.setDuration(360)
+            animation.setStartValue(original_height)
+            animation.setEndValue(1)
+            animation.setEasingCurve(QEasingCurve.InOutCubic)
+            animation.valueChanged.connect(lambda h,r=row,e=epoch:self.part_table.setRowHeight(r,int(h)) if e==self._render_epoch else None)
+            self._completion_animations.append(animation)
+            animation.finished.connect(lambda a=animation,e=epoch:self._finish_completion_animation(a,e))
+            animation.start()
+        else:
+            effect=QGraphicsOpacityEffect(card);card.setGraphicsEffect(effect)
+            opacity=QPropertyAnimation(effect,b'opacity',card)
+            opacity.setDuration(360);opacity.setStartValue(1.0);opacity.setEndValue(0.0)
+            opacity.setEasingCurve(QEasingCurve.InOutCubic)
+            shrink=QPropertyAnimation(card,b'maximumHeight',card)
+            shrink.setDuration(360);shrink.setStartValue(max(1,card.height()));shrink.setEndValue(0)
+            shrink.setEasingCurve(QEasingCurve.InOutCubic)
+            self._completion_animations.append((opacity,shrink))
+            opacity.finished.connect(lambda o=opacity,h=shrink,e=epoch:self._finish_completion_animation((o,h),e))
+            opacity.start();shrink.start()
+
+    def _finish_completion_animation(self,animation,epoch):
+        try:self._completion_animations.remove(animation)
+        except ValueError:pass
+        if epoch!=self._render_epoch:return
+        if self._completion_animations:return
+        if not hasattr(self,'set_window') or not self.set_window.isVisible():return
+        if self.state_filter.currentText()!='Само липсващи':return
+        self.render_parts(preserve_scroll=True)
+
+    def render_parts(self,preserve_scroll=False):
+        preserve_scroll = preserve_scroll is True
         if not hasattr(self,'part_container'):return
-        all_parts=sort_inventory_parts(self.filtered_parts(),self.mode.currentText())
-        maxpage=max(0,(len(all_parts)-1)//self.page_size);self.page=max(0,min(self.page,maxpage))
-        selected=all_parts[self.page*self.page_size:(self.page+1)*self.page_size]
-        self.page_info.setText(f'Страница {self.page+1}/{maxpage+1} · {len(selected)} показани · Общо {len(all_parts)} вида части')
+        # Any pending animation belongs to the previous page. Stop it before
+        # deleting its widgets, otherwise Qt may retain dangling references.
+        for active in self._completion_animations:
+            for animation in (active if isinstance(active,tuple) else (active,)):
+                try:animation.stop()
+                except RuntimeError:pass
+        self._completion_animations.clear()
+        self._render_epoch+=1
+        current_mode=self.mode.currentText()
+        scroller=self.part_table if current_mode=='Таблица' else (self.cards_scroller if current_mode=='Карти' else self.book_scroller)
+        scroll_before=scroller.verticalScrollBar().value() if preserve_scroll else None
+        all_parts=sort_inventory_parts(self.filtered_parts(),current_mode)
+        # Compute the number of columns *before* pagination. Otherwise 36
+        # pieces rendered in five columns leave a nearly empty last row while
+        # the same color continues on the next page.
+        if current_mode=='Таблица':
+            cols=1
+        else:
+            viewport=(self.cards_scroller if current_mode=='Карти' else self.book_scroller).viewport()
+            available=max(350,viewport.width()-34)
+            minimum=260 if current_mode=='Карти' else 175
+            cols=max(1,min(5,available//minimum))
+        page_capacity=inventory_page_capacity(current_mode,cols,self.page_size)
+        # Keep the first formerly visible part on screen after resizing.
+        # Switching view mode already resets page to zero.
+        if self._page_mode==current_mode and self._page_capacity!=page_capacity:
+            self.page=(self.page*self._page_capacity)//page_capacity
+        self._page_mode=current_mode
+        self._page_capacity=page_capacity
+        maxpage=max(0,(len(all_parts)-1)//page_capacity)
+        self.page=max(0,min(self.page,maxpage))
+        selected=all_parts[self.page*page_capacity:(self.page+1)*page_capacity]
+        regular_total=sum(int(x['required']) for x in self.current_parts if not x['spare'] and not x['alternate'])
+        spare_total=sum(int(x['required']) for x in self.current_parts if x['spare'] and not x['alternate'])
+        self.page_info.setText(f'Страница {self.page+1}/{maxpage+1} · {len(selected)} показани · Общо {len(all_parts)} вида · {regular_total} части + {spare_total} резервни')
         self.prev_btn.setEnabled(self.page>0);self.next_btn.setEnabled(self.page<maxpage)
         self.part_model.set_items(selected)
         mode=self.mode.currentText();self.part_container.setCurrentIndex(['Таблица','Карти','Книжка'].index(mode))
-        if mode=='Таблица':return
+        if mode=='Таблица':
+            if scroll_before is not None:
+                QTimer.singleShot(0,lambda sc=scroller,n=scroll_before:sc.verticalScrollBar().setValue(min(n,sc.verticalScrollBar().maximum())))
+            return
         lay=self.cards_grid if mode=='Карти' else self.book_grid
         self.clear_layout(lay)
         scroller=self.cards_scroller if mode=='Карти' else self.book_scroller
-        available=max(350,scroller.viewport().width()-34)
-        minimum=260 if mode=='Карти' else 175
-        cols=max(1,min(5,available//minimum))
+        # ``cols`` is the same width-derived count used for pagination above.
         place_row=0;place_col=0;last_color=None;last_spare=None
         for i,p in enumerate(selected):
             if mode=='Книжка' and p['spare']!=last_spare:
@@ -1799,7 +1913,7 @@ class MainWindow(Features21, QMainWindow):
             for ctl in (minus,plus,qty,checked):ctl.setEnabled(can_edit)
             if not can_edit:
                 info.setToolTip('Започни проверка, за да отбелязваш наличните части.' if not self.current_set['started'] else 'Алтернативите не се броят отделно.')
-            def change_count(value,part=p,indicator_update=update_info,editor=qty):
+            def change_count(value,part=p,indicator_update=update_info,editor=qty,card=f):
                 value=max(0,min(int(value),int(part['required'])))
                 editor.setText(str(value))
                 if value==int(part['owned']):return
@@ -1812,6 +1926,8 @@ class MainWindow(Features21, QMainWindow):
                         self.part_model.dataChanged.emit(self.part_model.index(row,4),self.part_model.index(row,9))
                         break
                 self.on_data_changed(False)
+                if self.state_filter.currentText()=='Само липсващи' and value>=int(part['required']):
+                    self.animate_completed_part(part['id'],card)
             def entered_count(editor=qty,part=p,save=change_count):
                 raw=editor.text().strip()
                 save(int(raw) if raw.isdecimal() else part['owned'])
@@ -1832,8 +1948,15 @@ class MainWindow(Features21, QMainWindow):
             if place_col>=cols:place_col=0;place_row+=1
         for i in range(cols):lay.setColumnStretch(i,1)
         self.schedule_visible_images()
+        if scroll_before is not None:
+            QTimer.singleShot(0,lambda sc=scroller,n=scroll_before:sc.verticalScrollBar().setValue(min(n,sc.verticalScrollBar().maximum())))
 
     def eventFilter(self,obj,event):
+        if event.type()==QEvent.Resize and hasattr(self,'loose_table') and obj is self.loose_table.viewport():
+            if not hasattr(self,'loose_resize_timer'):
+                self.loose_resize_timer=QTimer(self);self.loose_resize_timer.setSingleShot(True)
+                self.loose_resize_timer.timeout.connect(self.update_loose_row_heights)
+            self.loose_resize_timer.start(120)
         if event.type()==QEvent.Resize and hasattr(self,'missing_table') and obj is self.missing_table.viewport():
             if not hasattr(self,'missing_resize_timer'):
                 self.missing_resize_timer=QTimer(self);self.missing_resize_timer.setSingleShot(True)
@@ -1843,7 +1966,7 @@ class MainWindow(Features21, QMainWindow):
             if obj in (self.cards_scroller.viewport(),self.book_scroller.viewport()):
                 if not hasattr(self,'resize_grid_timer'):
                     self.resize_grid_timer=QTimer(self);self.resize_grid_timer.setSingleShot(True)
-                    self.resize_grid_timer.timeout.connect(self.render_parts)
+                    self.resize_grid_timer.timeout.connect(lambda:self.render_parts(preserve_scroll=True))
                 self.resize_grid_timer.start(180)
         return super().eventFilter(obj,event)
 
@@ -1890,6 +2013,8 @@ class MainWindow(Features21, QMainWindow):
         self.db.set_owned(p['id'],n);self.metrics.track('part_checked');p['owned']=max(0,min(p['required'],n))
         self.part_model.dataChanged.emit(self.part_model.index(idx.row(),4),self.part_model.index(idx.row(),9))
         self.on_data_changed(False)
+        if self.state_filter.currentText()=='Само липсващи' and p['owned']>=p['required']:
+            self.animate_completed_part(p['id'])
     def table_clicked(self,idx):
         if idx.isValid() and idx.column() not in (4,7,8,9):self.edit_part(self.part_model.items[idx.row()])
     def part_menu(self,point):
@@ -1910,7 +2035,8 @@ class MainWindow(Features21, QMainWindow):
         elif self.current_set and hasattr(self,'set_window') and self.set_window.isVisible():
             s=self.db.row('''SELECT SUM(CASE WHEN spare=0 AND alternate=0 THEN required ELSE 0 END) total,
                               SUM(CASE WHEN spare=0 AND alternate=0 THEN owned ELSE 0 END) owned FROM parts WHERE set_id=?''',(self.current_set['id'],))
-            self.set_progress.setText(f'Налични: {s["owned"] or 0} / {s["total"] or 0} · Липсват: {(s["total"] or 0)-(s["owned"] or 0)}')
+            spares=sum(int(p['required']) for p in self.current_parts if p['spare'] and not p['alternate'])
+            self.set_progress.setText(f'Налични: {s["owned"] or 0} / {s["total"] or 0} · Липсват: {(s["total"] or 0)-(s["owned"] or 0)} · Общо части: {s["total"] or 0} · Резервни: {spares}')
         self.statusBar().showMessage('✓ Промените са запазени',3000)
     def show_missing(self):
         self.all_missing_data=self.db.missing(self.missing_spares.isChecked())
@@ -1996,7 +2122,28 @@ class MainWindow(Features21, QMainWindow):
         for r in self.loose_data:
             title=r['name'][:42] + ('…' if len(r['name'])>42 else '')
             rows.append(['', f"{title}\n#{r['part_num']}", r['color'], r['quantity']])
+        # Match part number AND color; compare against actually missing stock
+        # in started, owned set instances. Never move stock automatically.
+        needed=self.db.rows('''SELECT p.part_num,p.color_id,p.set_id,s.set_num,
+                      s.image AS image,SUM(p.required-p.owned) AS missing
+                 FROM parts p JOIN sets s ON s.id=p.set_id
+                 WHERE s.started=1 AND p.alternate=0 AND p.required>p.owned
+                 GROUP BY p.part_num,p.color_id,p.set_id,s.set_num,s.image
+                 ORDER BY s.set_num,s.id''')
+        sources={}
+        for source in needed:
+            sources.setdefault((source['part_num'],source['color_id']),[]).append(source)
+        self.loose_model.set_sources=sources
+        for row in rows:row.append('')
         self.loose_model.set_rows(rows, self.loose_data)
+        self.update_loose_row_heights()
+    def update_loose_row_heights(self):
+        if not hasattr(self,'loose_table') or not hasattr(self,'loose_data'):return
+        width=max(110,self.loose_table.columnWidth(4))
+        for row in range(len(self.loose_data)):
+            height=self.loose_delegate.row_height(len(self.loose_model.sources_for(row)),width)
+            if self.loose_table.rowHeight(row)!=height:
+                self.loose_table.setRowHeight(row,height)
     def loose_details(self,idx):
         if not idx.isValid():return
         p=self.loose_data[idx.row()]
@@ -2163,12 +2310,20 @@ class SimpleModel(QAbstractTableModel):
 
 class LooseModel(SimpleModel):
     def __init__(self,images,rows):
-        super().__init__(['Снимка','Част / номер','Цвят','Брой налични'],rows)
-        self.images=images;self.parts=[]
+        super().__init__(['Снимка','Част / номер','Цвят','Брой налични','Подходящи комплекти'],rows)
+        self.images=images;self.parts=[];self.set_sources={}
     def set_rows(self,rows,parts=None):
         self.parts=parts or []
         super().set_rows(rows)
+    def sources_for(self,row):
+        if 0<=row<len(self.parts):
+            p=self.parts[row]
+            return self.set_sources.get((p['part_num'],p['color_id']),[])
+        return []
     def data(self,index,role=Qt.DisplayRole):
+        if index.isValid() and index.column()==4:
+            if role in (Qt.DisplayRole,Qt.DecorationRole):return None
+            if role==Qt.ToolTipRole:return 'Комплекти с недостиг. Двоен клик за разпределяне.'
         if index.isValid() and index.column()==0 and role==Qt.DecorationRole and index.row()<len(self.parts):
             pm=self.images.get(self.parts[index.row()].get('image',''),(138,102))
             return pm if not pm.isNull() else None
