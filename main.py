@@ -16,6 +16,7 @@ from PySide6.QtPrintSupport import QPrinter, QPrintDialog
 from PySide6.QtSvg import QSvgRenderer
 from features21 import Features21
 from usage_metrics import UsageMetrics
+from quantity_ops import add_found
 
 # Portable storage: next to main.py in development, next to .exe when frozen.
 PROGRAM_DIR = Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else Path(__file__).resolve().parent
@@ -147,6 +148,18 @@ def inventory_page_capacity(mode, columns, base=36):
     columns = max(1, int(columns))
     base = max(1, int(base))
     return ((base + columns - 1) // columns) * columns
+
+
+def section_header_slot(row, col, columns):
+    """Use otherwise blank row cells for the following color/section heading.
+
+    Returns (header_row, header_column, column_span, next_row, next_column).
+    This keeps visible full color headings without four empty holes beside a
+    lone part at the end of a color group.
+    """
+    columns=max(1,int(columns))
+    col=max(0,min(columns-1,int(col)))
+    return row,col,columns-col,row+1,0
 
 
 CSS = """
@@ -855,12 +868,15 @@ class PartModel(QAbstractTableModel):
         if role==Qt.DecorationRole and c==0:
             pm=self.owner.images.get(p['image'],(185,135))
             return pm if not pm.isNull() else None
+        if role==Qt.EditRole and c==4:
+            # Editable table cell accepts *newly found* pieces, not the total.
+            return ''
         if role in (Qt.DisplayRole,Qt.EditRole):
             vals=['',f"{p['name'][:48] + ('…' if len(p['name'])>48 else '')}\n#{p['part_num']}",p['color'],p['required'],p['owned'],max(0,p['required']-p['owned']),
                   'Резервна' if p['spare'] else ('Алтернатива' if p['alternate'] else 'Основна'),'−','+','✓']
             return vals[c]
         if role==Qt.TextAlignmentRole and c in [3,4,5,7,8,9]: return Qt.AlignCenter
-        if role==Qt.ToolTipRole:return f"{p['name']}\n#{p['part_num']} · {p['color']}"
+        if role==Qt.ToolTipRole:return f"{p['name']}\n#{p['part_num']} · {p['color']}" + ('\nВъведи НОВОоткритите бройки и натисни Enter.' if c==4 else '')
         return None
     def flags(self,idx):
         base=Qt.ItemIsEnabled|Qt.ItemIsSelectable
@@ -871,7 +887,13 @@ class PartModel(QAbstractTableModel):
         if role!=Qt.EditRole or idx.column()!=4:return False
         try: v=int(value)
         except (TypeError,ValueError): return False
-        p=self.items[idx.row()];self.owner.db.set_owned(p['id'],v);p['owned']=max(0,min(v,p['required']))
+        p=self.items[idx.row()]
+        if v<0 or v>int(p['required'])-int(p['owned']):
+            QMessageBox.warning(self.owner,'Невалидно количество',
+                f'Въведи колко НОВИ бройки си намерила (от 0 до {int(p["required"])-int(p["owned"])}).')
+            return False
+        self.owner.db.set_owned(p['id'],add_found(p['owned'],p['required'],v))
+        p['owned']=add_found(p['owned'],p['required'],v)
         self.dataChanged.emit(self.index(idx.row(),4),self.index(idx.row(),5));self.owner.on_data_changed(refresh_parts=False)
         if self.owner.state_filter.currentText()=='Само липсващи' and p['owned']>=p['required']:
             self.owner.animate_completed_part(p['id'])
@@ -884,14 +906,16 @@ class QuantityDialog(QDialog):
         v=QVBoxLayout(self);v.setSpacing(14)
         h=QHBoxLayout();h.addWidget(picture(images,p['image'],125,110))
         h.addWidget(label(f"<b>{html.escape(p['name'])}</b><br>№ {html.escape(p['part_num'])}<br>{html.escape(p['color'])}<br>Необходими: {p['required']}"));v.addLayout(h)
-        r=QHBoxLayout();self.spin=QSpinBox();self.spin.setRange(0,p['required']);self.spin.setValue(p['owned']);self.spin.setMinimumHeight(48)
+        r=QHBoxLayout();self.spin=QSpinBox();self.spin.setRange(0,max(0,int(p['required'])-int(p['owned'])));self.spin.setValue(0);self.spin.setMinimumHeight(40)
         self.spin.setButtonSymbols(QSpinBox.NoButtons)
+        self.spin.lineEdit().returnPressed.connect(self.accept)
         r.addWidget(make_button('−',lambda:self.spin.setValue(self.spin.value()-1)))
         r.addWidget(self.spin,1);r.addWidget(make_button('+',lambda:self.spin.setValue(self.spin.value()+1)));v.addLayout(r)
+        v.addWidget(label(f'Вече намерени: {p["owned"]} бр. · Въведи само новите бройки и натисни Enter/Запази.'))
         self.missing=label();v.addWidget(self.missing)
-        self.spin.valueChanged.connect(lambda n:self.missing.setText(f'Липсват: {p["required"]-n} бр.'))
+        self.spin.valueChanged.connect(lambda n:self.missing.setText(f'Липсват: {max(0,p["required"]-p["owned"]-n)} бр.'))
         self.spin.valueChanged.emit(self.spin.value())
-        v.addWidget(make_button('✓ Всички налични',lambda:self.spin.setValue(p['required'])))
+        v.addWidget(make_button('✓ Всички налични',lambda:self.spin.setValue(max(0,p['required']-p['owned']))))
         v.addWidget(make_button('В кои други мои LEGO се използва?',self.where_used))
         v.addWidget(make_button('↔ Премести / вземи от свободни части',self.transfer))
         r=QHBoxLayout();r.addStretch();r.addWidget(make_button('Отказ',self.reject));r.addWidget(make_button('Запази',self.accept,True));v.addLayout(r)
@@ -903,7 +927,7 @@ class QuantityDialog(QDialog):
         self.reject()
         self.parent().open_transfer(self.p)
     def accept(self):
-        self.db.set_owned(self.p['id'],self.spin.value());self.on_save();super().accept()
+        self.db.set_owned(self.p['id'],add_found(self.p['owned'],self.p['required'],self.spin.value()));self.on_save();super().accept()
 
 class TransferDialog(QDialog):
     def __init__(self,parent,db,num,cid,target=None):
@@ -1122,7 +1146,7 @@ class MainWindow(Features21, QMainWindow):
         try:
             shown_version=json.loads((PROGRAM_DIR/'version.json').read_text(encoding='utf8')).get('version','2.0.1')
         except (OSError,ValueError):
-            shown_version='2.1.12'
+            shown_version='2.1.14'
         self.shown_version=shown_version
         self.setWindowTitle('LEGO Collection Manager '+shown_version);self.setWindowIcon(QIcon(str(PROGRAM_DIR / 'collector_icon.ico')));self.resize(1450,900);self.setMinimumSize(840,600)
         self.feature_init();self.build_ui()
@@ -1234,6 +1258,18 @@ class MainWindow(Features21, QMainWindow):
         page=QWidget();v=QVBoxLayout(page)
         h=QHBoxLayout();h.addWidget(label('Моите LEGO',heading=True));h.addStretch()
         self.feature_set_header(h);h.addWidget(make_button('＋ Добави комплект',lambda:self.navigate(0),True));v.addLayout(h)
+        search_row=QHBoxLayout()
+        self.collection_search=QLineEdit()
+        self.collection_search.setPlaceholderText('Търси в Моите LEGO по име, номер или серия…')
+        self.collection_search.setClearButtonEnabled(True)
+        self.collection_search_timer=QTimer(self)
+        self.collection_search_timer.setSingleShot(True)
+        self.collection_search_timer.timeout.connect(self.show_sets)
+        self.collection_search.returnPressed.connect(self.show_sets)
+        self.collection_search.textChanged.connect(lambda _text:self.collection_search_timer.start(180))
+        search_row.addWidget(self.collection_search,1)
+        search_row.addWidget(compact_action(make_button('Търси',self.show_sets)))
+        v.addLayout(search_row)
         self.sets_scroll=QScrollArea();self.sets_scroll.setWidgetResizable(True)
         self.sets_host=QWidget();self.sets_grid=QGridLayout(self.sets_host);self.sets_grid.setSpacing(15);self.sets_grid.setAlignment(Qt.AlignTop)
         self.sets_scroll.setWidget(self.sets_host);enable_touch_scroll(self.sets_scroll);v.addWidget(self.sets_scroll);self.stack.addWidget(page)
@@ -1644,11 +1680,10 @@ class MainWindow(Features21, QMainWindow):
             return
         removed_images=self.images.cleanup_unused(self.db, candidate_images)
         self.feature_cleanup_box_art(entry['set_num'])
-        if self.current_set and self.current_set.get('id')==sid:
-            if hasattr(self,'set_window') and self.set_window.isVisible():
-                self.set_window.close()
-            self.current_set=None
-            self.current_parts=[]
+        detail=getattr(self,'set_windows',{}).get(sid)
+        if detail is not None:
+            detail.pending_amounts.clear()  # Deletion already explicitly confirmed.
+            detail.close()
         self.show_sets()
         self.refresh_search_cards()
         if self.stack.currentIndex()==2:self.show_missing()
@@ -1657,59 +1692,26 @@ class MainWindow(Features21, QMainWindow):
             f'Комплектът е изтрит. Почистени снимки: {removed_images}. Резервно копие: {backup_file.name}',12000)
 
     def open_set(self,sid):
-        self.current_set=self.db.row('SELECT * FROM sets WHERE id=?',(sid,))
-        if not self.current_set:return
-        if hasattr(self,'set_window') and self.set_window.isVisible():self.set_window.close()
-        self.set_window=QDialog(self);self.set_window.setWindowTitle(f'{self.current_set["set_num"]} · {self.current_set["name"]}')
-        self.set_window.setMinimumSize(760,560);self.set_window.resize(1240,780)
-        v=QVBoxLayout(self.set_window);v.setContentsMargins(18,16,18,14);v.setSpacing(12)
-        header=QHBoxLayout();header.addWidget(picture(self.images,self.current_set['image'],105,85))
-        titlebox=QVBoxLayout();titlebox.addWidget(label(self.current_set['set_num'],muted=True));title=label(html.escape(self.current_set['name']));title.setObjectName('heading');title.setWordWrap(True);titlebox.addWidget(title)
-        self.set_progress=label();titlebox.addWidget(self.set_progress);header.addLayout(titlebox,1)
-        self.start_btn=make_button('▶ Започни проверка',self.start_check,True)
-        header.addWidget(compact_action(self.start_btn));header.addWidget(compact_action(make_button('Нова проверка',self.reset_check)))
-        header.addWidget(compact_action(make_button('Печат',self.print_set)))
-        delete_btn=make_button('Изтрий комплект',lambda checked=False,id=sid:self.confirm_delete_set(id))
-        delete_btn.setObjectName('danger')
-        header.addWidget(compact_action(delete_btn))
-        v.addLayout(header)
-        tools=QHBoxLayout();self.set_filter=QLineEdit();self.set_filter.setPlaceholderText('Търси по име или номер на част')
-        self.set_filter.textChanged.connect(self.render_parts);tools.addWidget(self.set_filter,2)
-        self.color_filter=QComboBox();self.color_filter.currentIndexChanged.connect(self.render_parts);tools.addWidget(self.color_filter)
-        self.state_filter=QComboBox();self.state_filter.addItems(['Всички части','Само липсващи','Само налични','Резервни части','Алтернативи'])
-        self.state_filter.currentIndexChanged.connect(self.render_parts);tools.addWidget(self.state_filter)
-        self.mode=QComboBox();self.mode.addItems(['Таблица','Карти','Книжка']);self.mode.setCurrentText(self.view_mode)
-        self.mode.currentTextChanged.connect(self.set_view_mode);tools.addWidget(self.mode)
-        tools.addWidget(label('Размер:',muted=True))
-        self.image_slider=QSlider(Qt.Horizontal);self.image_slider.setRange(85,220);self.image_slider.setValue(getattr(self,'image_size',155));self.image_slider.setFixedWidth(95)
-        self.image_slider.valueChanged.connect(self.resize_part_images);tools.addWidget(self.image_slider)
-        v.addLayout(tools)
-        self.part_container=QStackedWidget();v.addWidget(self.part_container,1)
-        self.part_model=PartModel(self)
-        self.part_table=QTableView();self.part_table.setModel(self.part_model);enable_touch_scroll(self.part_table)
-        self.part_table.setItemDelegate(ImageButtonDelegate(self.part_table,0,(7,8,9)))
-        self.part_table.setIconSize(QSize(155,125))
-        self.format_table(self.part_table,148);self.part_table.horizontalHeader().setSectionResizeMode(1,QHeaderView.Interactive)
-        self.part_table.setColumnWidth(0,200);self.part_table.setColumnWidth(1,215);self.part_table.setColumnWidth(2,125)
-        for col in (7,8,9):self.part_table.setColumnWidth(col,50)
-        self.part_table.doubleClicked.connect(self.table_clicked)
-        self.part_table.clicked.connect(self.table_action)
-        self.part_table.setContextMenuPolicy(Qt.CustomContextMenu);self.part_table.customContextMenuRequested.connect(self.part_menu)
-        self.part_container.addWidget(self.part_table);self.resize_part_images(self.image_slider.value())
-        self.cards_scroller=QScrollArea();self.cards_scroller.setWidgetResizable(True)
-        self.cards_host=QWidget();self.cards_grid=QGridLayout(self.cards_host);self.cards_grid.setAlignment(Qt.AlignTop)
-        self.cards_scroller.setWidget(self.cards_host);enable_touch_scroll(self.cards_scroller);self.part_container.addWidget(self.cards_scroller)
-        self.cards_scroller.verticalScrollBar().valueChanged.connect(self.schedule_visible_images)
-        self.cards_scroller.viewport().installEventFilter(self)
-        self.book_scroller=QScrollArea();self.book_scroller.setWidgetResizable(True)
-        self.book_host=QWidget();self.book_grid=QGridLayout(self.book_host);self.book_grid.setAlignment(Qt.AlignTop)
-        self.book_scroller.setWidget(self.book_host);enable_touch_scroll(self.book_scroller);self.part_container.addWidget(self.book_scroller)
-        self.book_scroller.verticalScrollBar().valueChanged.connect(self.schedule_visible_images)
-        self.book_scroller.viewport().installEventFilter(self)
-        bottom=QHBoxLayout();self.page_info=label();bottom.addWidget(self.page_info);bottom.addStretch()
-        self.prev_btn=make_button('← Предишна',lambda:self.change_page(-1));self.next_btn=make_button('Следваща →',lambda:self.change_page(1))
-        bottom.addWidget(self.prev_btn);bottom.addWidget(self.next_btn);v.addLayout(bottom)
-        self.load_set_parts();self.set_window.show();self.schedule_visible_images()
+        """One independent modeless window per set instance, not one shared editor."""
+        if not hasattr(self,'set_windows'):
+            self.set_windows={}
+        existing=self.set_windows.get(sid)
+        if existing is not None:
+            try:
+                if existing.isMinimized():existing.showNormal()
+                existing.raise_()
+                existing.activateWindow()
+                return
+            except RuntimeError:
+                self.set_windows.pop(sid,None)
+        if not self.db.row('SELECT id FROM sets WHERE id=?',(sid,)):
+            return
+        detail=SetDetailDialog(self,sid)
+        self.set_windows[sid]=detail
+        detail.show()
+        detail.raise_()
+        detail.schedule_visible_images()
+
     def load_set_parts(self):
         self.current_set=self.db.row('SELECT * FROM sets WHERE id=?',(self.current_set['id'],))
         self.current_parts=self.db.parts_for(self.current_set['id'])
@@ -1862,16 +1864,16 @@ class MainWindow(Features21, QMainWindow):
         place_row=0;place_col=0;last_color=None;last_spare=None
         for i,p in enumerate(selected):
             if mode=='Книжка' and p['spare']!=last_spare:
-                if place_col:place_row+=1;place_col=0
                 section=label('Резервни части' if p['spare'] else 'Основни части')
                 section.setObjectName('sectionHeading')
-                lay.addWidget(section,place_row,0,1,cols)
-                place_row+=1;last_color=None;last_spare=p['spare']
+                r,c,span,place_row,place_col=section_header_slot(place_row,place_col,cols)
+                lay.addWidget(section,r,c,1,span)
+                last_color=None;last_spare=p['spare']
             if mode=='Книжка' and p['color']!=last_color:
-                if place_col:place_row+=1;place_col=0
                 heading=label(f'{p["color"]}  ·  {sum(x["color"]==p["color"] for x in all_parts)} вида части')
                 heading.setObjectName('sectionHeading')
-                lay.addWidget(heading,place_row,0,1,cols);place_row+=1
+                r,c,span,place_row,place_col=section_header_slot(place_row,place_col,cols)
+                lay.addWidget(heading,r,c,1,span)
                 last_color=p['color']
             f,fl=panel_layout();f.setObjectName('inventoryCard')
             fl.setContentsMargins(10,9,10,9);fl.setSpacing(5)
@@ -1890,32 +1892,35 @@ class MainWindow(Features21, QMainWindow):
             compact_action(minus,31);compact_action(plus,31)
             # Plain editable line edit rather than QSpinBox: some Windows/Fusion
             # styles render the internal spin-box editor text invisibly.
-            qty=QLineEdit(str(int(p['owned'])))
+            qty=QLineEdit(self.pending_amounts.get(p['id'],''))
             qty.setObjectName('partQuantityEditor')
             qty.setAlignment(Qt.AlignCenter)
-            qty.setFixedSize(68,32)
+            qty.setFixedSize(65,32)
             qty.setMaxLength(8)
             qty.setValidator(QIntValidator(0,int(p['required']),qty))
-            qty.setStyleSheet('QLineEdit#partQuantityEditor { background: #FFFFFF; color: #1D2936; border: 1px solid #B9C6D2; border-radius: 6px; padding: 2px 5px; font-size: 14px; font-weight: 600; selection-background-color: #D9E5F1; } QLineEdit#partQuantityEditor:disabled { color: #68788B; background: #F3F5F7; }')
-            qty.setToolTip('Напиши директно наличния брой, например 80, и натисни Enter или Tab.')
+            qty.setPlaceholderText('+ бр.')
+            qty.setStyleSheet('QLineEdit#partQuantityEditor {background:#FAFBFC;color:#273648;border:1px solid #D6DFE7;border-radius:6px;padding:2px 4px;font-size:13px;font-weight:550;} QLineEdit#partQuantityEditor:focus {border:1px solid #BE4651;background:#FFFFFF;}')
+            qty.setToolTip('Въведи НОВООТКРИТИТЕ бройки и натисни Enter. Полето се изчиства след запис.')
             controls.addStretch();controls.addWidget(minus);controls.addWidget(qty);controls.addWidget(plus);controls.addStretch()
             fl.addLayout(controls)
             checked=QCheckBox('Всички налични')
             checked.setChecked(p['owned']>=p['required']);fl.addWidget(checked)
             info=label('');fl.addWidget(info)
             def update_info(part=p,box=checked,indicator=info):
-                remaining=max(0,part['required']-part['owned'])
-                indicator.setText(f'✓ Налични {part["owned"]}/{part["required"]}' if remaining==0 else f'Липсват: {remaining} бр.  ·  Налични: {part["owned"]}/{part["required"]}')
-                indicator.setStyleSheet('color:#22704d;font-weight:700;' if remaining==0 else 'color:#b34b50;font-weight:700;')
+                remaining=max(0,int(part['required'])-int(part['owned']))
+                if remaining:
+                    indicator.setText(f'<b style="color:#B62937;font-size:16px">ЛИПСВАТ {remaining}</b>  <span style="color:#376C55">· Намерени {part["owned"]}/{part["required"]}</span>')
+                else:
+                    indicator.setText(f'<b style="color:#237651;font-size:15px">✓ Всички {part["required"]} налични</b>')
+                indicator.setTextFormat(Qt.RichText)
                 box.blockSignals(True);box.setChecked(remaining==0);box.blockSignals(False)
             update_info()
             can_edit=bool(self.current_set['started'] and not p['alternate'])
             for ctl in (minus,plus,qty,checked):ctl.setEnabled(can_edit)
             if not can_edit:
                 info.setToolTip('Започни проверка, за да отбелязваш наличните части.' if not self.current_set['started'] else 'Алтернативите не се броят отделно.')
-            def change_count(value,part=p,indicator_update=update_info,editor=qty,card=f):
+            def change_count(value,part=p,indicator_update=update_info,card=f):
                 value=max(0,min(int(value),int(part['required'])))
-                editor.setText(str(value))
                 if value==int(part['owned']):return
                 self.db.set_owned(part['id'],value)
                 self.metrics.track('part_checked')
@@ -1928,15 +1933,27 @@ class MainWindow(Features21, QMainWindow):
                 self.on_data_changed(False)
                 if self.state_filter.currentText()=='Само липсващи' and value>=int(part['required']):
                     self.animate_completed_part(part['id'],card)
-            def entered_count(editor=qty,part=p,save=change_count):
+            def input_changed(text,part=p):
+                if text.strip(): self.pending_amounts[part['id']]=text.strip()
+                else: self.pending_amounts.pop(part['id'],None)
+            qty.textEdited.connect(input_changed)
+            def add_typed(part=p,editor=qty,save=change_count):
                 raw=editor.text().strip()
-                save(int(raw) if raw.isdecimal() else part['owned'])
-            qty.editingFinished.connect(entered_count)
-            # Clicking +/- first commits any number currently typed in the field.
-            minus.clicked.connect(lambda _checked=False,editor=qty,part=p,save=change_count:
-                                  save(max(0,int(editor.text()) if editor.text().isdecimal() else part['owned'])-1))
-            plus.clicked.connect(lambda _checked=False,editor=qty,part=p,save=change_count:
-                                 save((int(editor.text()) if editor.text().isdecimal() else part['owned'])+1))
+                if not raw:return
+                if not raw.isdecimal():
+                    QMessageBox.warning(self,'Невалидно количество','Въведи цяло положително число.');return
+                addition=int(raw)
+                remaining=int(part['required'])-int(part['owned'])
+                if addition>remaining:
+                    QMessageBox.warning(self,'Твърде много бройки',f'За тази част липсват само {remaining} бр.\nКоригирай въведеното количество.')
+                    editor.setFocus();return
+                save(add_found(part['owned'],part['required'],addition))
+                self.pending_amounts.pop(part['id'],None)
+                editor.blockSignals(True);editor.clear();editor.blockSignals(False)
+            qty.returnPressed.connect(add_typed)
+            # +/- modifies the saved count, never the temporary quantity draft.
+            minus.clicked.connect(lambda _checked=False,part=p,save=change_count:save(int(part['owned'])-1))
+            plus.clicked.connect(lambda _checked=False,part=p,save=change_count:save(int(part['owned'])+1))
             checked.toggled.connect(lambda value,part=p,save=change_count:save(part['required'] if value else 0))
             if mode=='Карти':
                 fl.addWidget(compact_action(make_button('Подробности / Премести',lambda _checked=False,part=p:self.edit_part(part))))
@@ -2226,6 +2243,8 @@ class MainWindow(Features21, QMainWindow):
         self.stats_text.setText(f'Комплекти: {len(s)}\n\nЗапочнати проверки: {len(active)}\n\nНапълно комплектовани: {completed}\n\nЛипсващи задължителни части: {missing}\n\nСвободни части: {loose}')
     def undo(self):
         if self.db.undo_last():
+            for detail in list(getattr(self,'set_windows',{}).values()):
+                if detail.isVisible():detail.load_set_parts()
             self.on_data_changed(True);self.navigate(self.stack.currentIndex())
         else:QMessageBox.information(self,'Отмяна','Няма действие за отмяна в тази сесия.')
     def refresh_pictures(self,url):
@@ -2233,7 +2252,8 @@ class MainWindow(Features21, QMainWindow):
         image_roots=[self.search_host,self.sets_host]
         for name in ('rev_host','finish_host'):
             if hasattr(self,name):image_roots.append(getattr(self,name))
-        if hasattr(self,'set_window') and self.set_window.isVisible():image_roots.append(self.set_window)
+        for dialog in list(getattr(self,'set_windows',{}).values()):
+            if dialog.isVisible():image_roots.append(dialog)
         for root in image_roots:
             for pic in root.findChildren(QLabel):
                 if pic.property('image_url')==url and not pic.property('lazy_image_pending'):
@@ -2250,11 +2270,12 @@ class MainWindow(Features21, QMainWindow):
                 if any(source.get('image')==url for source in sources.get((item['part_num'],item['color_id']),[])):
                     ix=self.missing_model.index(i,4)
                     self.missing_model.dataChanged.emit(ix,ix)
-        if hasattr(self,'part_model') and self.part_model.rowCount():
-            for i,p in enumerate(self.part_model.items):
+        for dialog in list(getattr(self,'set_windows',{}).values()):
+            if not hasattr(dialog,'part_model'):continue
+            for i,p in enumerate(dialog.part_model.items):
                 if p['image']==url:
-                    ix=self.part_model.index(i,0)
-                    self.part_model.dataChanged.emit(ix,ix)
+                    ix=dialog.part_model.index(i,0)
+                    dialog.part_model.dataChanged.emit(ix,ix)
         if hasattr(self,'loose_model') and getattr(self.loose_model,'parts',None):
             for i,item in enumerate(self.loose_model.parts):
                 if item.get('image')==url:
@@ -2292,6 +2313,13 @@ class MainWindow(Features21, QMainWindow):
         dialog=QPrintDialog(printer,self)
         if dialog.exec()==QDialog.Accepted:doc.print_(printer)
     def closeEvent(self,event):
+        for detail in list(getattr(self,'set_windows',{}).values()):
+            if detail.isVisible() and not detail.confirm_pending_before_close():
+                event.ignore()
+                return
+        for detail in list(getattr(self,'set_windows',{}).values()):
+            detail.pending_amounts.clear()
+            detail.close()
         self.images.stopping=True
         self.images.pending.clear()
         self.db.db.commit()
@@ -2365,6 +2393,178 @@ class MissingModel(SimpleModel):
             p=self.parts[index.row()]
             return p['name']+' · '+p['part_num']
         return super().data(index,role)
+
+
+class SetDetailDialog(QDialog):
+    """Independent, modeless set editor. State belongs to each window."""
+    def __init__(self,owner,sid):
+        super().__init__(owner)
+        self.owner=owner
+        self.db=owner.db
+        self.images=owner.images
+        self.metrics=owner.metrics
+        self.current_set=None
+        self.current_parts=[]
+        self.view_mode='Таблица'
+        self.page=0
+        self.page_size=36
+        self._page_capacity=36
+        self._page_mode='Таблица'
+        self._render_epoch=0
+        self._completion_animations=[]
+        self.pending_amounts={}
+        self.setWindowFlags(Qt.Window | Qt.WindowMinMaxButtonsHint | Qt.WindowCloseButtonHint)
+        self.setAttribute(Qt.WA_DeleteOnClose,False)
+        self.build(sid)
+
+    def __getattr__(self,name):
+        # Shared services and commands stay with the owner. UI state never does.
+        owner=self.__dict__.get('owner')
+        if owner is None:raise AttributeError(name)
+        return getattr(owner,name)
+
+    def confirm_pending_before_close(self):
+        pending={pid:raw for pid,raw in self.pending_amounts.items() if raw.strip()}
+        if not pending:return True
+        lookup={p['id']:p for p in self.current_parts}
+        lines=[]
+        for pid,raw in pending.items():
+            part=lookup.get(pid,{})
+            lines.append(f'#{part.get("part_num",pid)} · {part.get("color","")}: +{raw} бр.')
+        msg=QMessageBox(self)
+        msg.setIcon(QMessageBox.Warning)
+        msg.setWindowTitle('Непотвърдени количества')
+        msg.setText('Има въведени бройки, за които не е натиснат Enter:')
+        msg.setInformativeText('\n'.join(lines[:12])+('\n…' if len(lines)>12 else ''))
+        cancel=msg.addButton('Отказ',QMessageBox.RejectRole)
+        discard=msg.addButton('Затвори без добавяне',QMessageBox.DestructiveRole)
+        apply=msg.addButton('Добави и затвори',QMessageBox.AcceptRole)
+        msg.exec()
+        chosen=msg.clickedButton()
+        if chosen is cancel or chosen is None:return False
+        if chosen is discard:
+            self.pending_amounts.clear()
+            return True
+        if chosen is apply:
+            changes=[]
+            for pid,raw in pending.items():
+                part=lookup.get(pid)
+                if part is None or not raw.isdecimal():
+                    QMessageBox.warning(self,'Невалидно количество',f'Провери количество за част #{part.get("part_num",pid) if part else pid}.')
+                    return False
+                remainder=int(part['required'])-int(part['owned'])
+                if int(raw)>remainder:
+                    QMessageBox.warning(self,'Невалидно количество',f'За част #{part["part_num"]} липсват само {remainder} бр., а си въвела {raw}.')
+                    return False
+                changes.append((pid,add_found(part['owned'],part['required'],int(raw))))
+            # One transaction, all pending inputs or none. Preserve Undo.
+            try:
+                before=[('part',pid,int(lookup[pid]['owned'])) for pid,_ in changes]
+                with self.db.db:
+                    for pid,n in changes:
+                        self.db.db.execute('UPDATE parts SET owned=? WHERE id=?',(n,pid))
+                self.db.undo=('move',before)
+                self.pending_amounts.clear()
+                self.owner.show_sets()
+                return True
+            except Exception as exc:
+                QMessageBox.critical(self,'Неуспешен запис',str(exc))
+                return False
+        return False
+
+    def closeEvent(self,event):
+        if not self.confirm_pending_before_close():
+            event.ignore();return
+        self.owner.set_windows.pop(self.current_set['id'],None)
+        self.owner.show_sets()
+        super().closeEvent(event)
+
+    def eventFilter(self,obj,event):
+        if event.type()==QEvent.Resize and hasattr(self,'part_container'):
+            if obj in (self.cards_scroller.viewport(),self.book_scroller.viewport()):
+                if not hasattr(self,'resize_grid_timer'):
+                    self.resize_grid_timer=QTimer(self);self.resize_grid_timer.setSingleShot(True)
+                    self.resize_grid_timer.timeout.connect(lambda:self.render_parts(preserve_scroll=True))
+                self.resize_grid_timer.start(180)
+        return QDialog.eventFilter(self,obj,event)
+
+    def build(self,sid):
+        self.current_set=self.db.row('SELECT * FROM sets WHERE id=?',(sid,))
+        if not self.current_set:return
+        self.set_window=self;self.setWindowTitle(f'{self.current_set["set_num"]} · {self.current_set["name"]}')
+        self.set_window.setMinimumSize(760,560);self.set_window.resize(1240,780)
+        v=QVBoxLayout(self.set_window);v.setContentsMargins(18,16,18,14);v.setSpacing(12)
+        header=QHBoxLayout();header.addWidget(picture(self.images,self.current_set['image'],105,85))
+        titlebox=QVBoxLayout();titlebox.addWidget(label(self.current_set['set_num'],muted=True));title=label(html.escape(self.current_set['name']));title.setObjectName('heading');title.setWordWrap(True);titlebox.addWidget(title)
+        self.set_progress=label();titlebox.addWidget(self.set_progress);header.addLayout(titlebox,1)
+        self.start_btn=make_button('▶ Започни проверка',self.start_check,True)
+        header.addWidget(compact_action(self.start_btn));header.addWidget(compact_action(make_button('Нова проверка',self.reset_check)))
+        header.addWidget(compact_action(make_button('Печат',self.print_set)))
+        delete_btn=make_button('Изтрий комплект',lambda checked=False,id=sid:self.confirm_delete_set(id))
+        delete_btn.setObjectName('danger')
+        header.addWidget(compact_action(delete_btn))
+        v.addLayout(header)
+        tools=QHBoxLayout();self.set_filter=QLineEdit();self.set_filter.setPlaceholderText('Търси по име или номер на част')
+        self.set_filter.textChanged.connect(self.render_parts);tools.addWidget(self.set_filter,2)
+        self.color_filter=QComboBox();self.color_filter.currentIndexChanged.connect(self.render_parts);tools.addWidget(self.color_filter)
+        self.state_filter=QComboBox();self.state_filter.addItems(['Всички части','Само липсващи','Само налични','Резервни части','Алтернативи'])
+        self.state_filter.currentIndexChanged.connect(self.render_parts);tools.addWidget(self.state_filter)
+        self.mode=QComboBox();self.mode.addItems(['Таблица','Карти','Книжка']);self.mode.setCurrentText(self.view_mode)
+        self.mode.currentTextChanged.connect(self.set_view_mode);tools.addWidget(self.mode)
+        tools.addWidget(label('Размер:',muted=True))
+        self.image_slider=QSlider(Qt.Horizontal);self.image_slider.setRange(85,220);self.image_slider.setValue(getattr(self,'image_size',155));self.image_slider.setFixedWidth(95)
+        self.image_slider.valueChanged.connect(self.resize_part_images);tools.addWidget(self.image_slider)
+        v.addLayout(tools)
+        self.part_container=QStackedWidget();v.addWidget(self.part_container,1)
+        self.part_model=PartModel(self)
+        self.part_table=QTableView();self.part_table.setModel(self.part_model);enable_touch_scroll(self.part_table)
+        self.part_table.setItemDelegate(ImageButtonDelegate(self.part_table,0,(7,8,9)))
+        self.part_table.setIconSize(QSize(155,125))
+        self.format_table(self.part_table,148);self.part_table.horizontalHeader().setSectionResizeMode(1,QHeaderView.Interactive)
+        self.part_table.setColumnWidth(0,200);self.part_table.setColumnWidth(1,215);self.part_table.setColumnWidth(2,125)
+        for col in (7,8,9):self.part_table.setColumnWidth(col,50)
+        self.part_table.doubleClicked.connect(self.table_clicked)
+        self.part_table.clicked.connect(self.table_action)
+        self.part_table.setContextMenuPolicy(Qt.CustomContextMenu);self.part_table.customContextMenuRequested.connect(self.part_menu)
+        self.part_container.addWidget(self.part_table);self.resize_part_images(self.image_slider.value())
+        self.cards_scroller=QScrollArea();self.cards_scroller.setWidgetResizable(True)
+        self.cards_host=QWidget();self.cards_grid=QGridLayout(self.cards_host);self.cards_grid.setAlignment(Qt.AlignTop)
+        self.cards_scroller.setWidget(self.cards_host);enable_touch_scroll(self.cards_scroller);self.part_container.addWidget(self.cards_scroller)
+        self.cards_scroller.verticalScrollBar().valueChanged.connect(self.schedule_visible_images)
+        self.cards_scroller.viewport().installEventFilter(self)
+        self.book_scroller=QScrollArea();self.book_scroller.setWidgetResizable(True)
+        self.book_host=QWidget();self.book_grid=QGridLayout(self.book_host);self.book_grid.setAlignment(Qt.AlignTop)
+        self.book_scroller.setWidget(self.book_host);enable_touch_scroll(self.book_scroller);self.part_container.addWidget(self.book_scroller)
+        self.book_scroller.verticalScrollBar().valueChanged.connect(self.schedule_visible_images)
+        self.book_scroller.viewport().installEventFilter(self)
+        bottom=QHBoxLayout();self.page_info=label();bottom.addWidget(self.page_info);bottom.addStretch()
+        self.prev_btn=make_button('← Предишна',lambda:self.change_page(-1));self.next_btn=make_button('Следваща →',lambda:self.change_page(1))
+        bottom.addWidget(self.prev_btn);bottom.addWidget(self.next_btn);v.addLayout(bottom)
+        self.load_set_parts();self.schedule_visible_images()
+
+
+# Reuse tested inventory behavior with isolated window state.
+SetDetailDialog.load_set_parts=MainWindow.load_set_parts
+SetDetailDialog.start_check=MainWindow.start_check
+SetDetailDialog.reset_check=MainWindow.reset_check
+SetDetailDialog.filtered_parts=MainWindow.filtered_parts
+SetDetailDialog.resize_part_images=MainWindow.resize_part_images
+SetDetailDialog.set_view_mode=MainWindow.set_view_mode
+SetDetailDialog.change_page=MainWindow.change_page
+SetDetailDialog.scroll_inventory_to_top=MainWindow.scroll_inventory_to_top
+SetDetailDialog.animate_completed_part=MainWindow.animate_completed_part
+SetDetailDialog._finish_completion_animation=MainWindow._finish_completion_animation
+SetDetailDialog.render_parts=MainWindow.render_parts
+SetDetailDialog.schedule_visible_images=MainWindow.schedule_visible_images
+SetDetailDialog.load_visible_images=MainWindow.load_visible_images
+SetDetailDialog.edit_part=MainWindow.edit_part
+SetDetailDialog.table_action=MainWindow.table_action
+SetDetailDialog.table_clicked=MainWindow.table_clicked
+SetDetailDialog.part_menu=MainWindow.part_menu
+SetDetailDialog.part_uses=MainWindow.part_uses
+SetDetailDialog.open_transfer=MainWindow.open_transfer
+SetDetailDialog.on_data_changed=MainWindow.on_data_changed
+SetDetailDialog.print_set=MainWindow.print_set
 
 if __name__=='__main__':
     if sys.platform.startswith('win'):

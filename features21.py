@@ -289,6 +289,9 @@ class Features21:
         _clear(self.sets_grid)
         rows=self.db.all_sets();counts=defaultdict(int)
         for s in rows:counts[s['set_num']]+=1
+        query=self.collection_search.text().strip().casefold() if hasattr(self,'collection_search') else ''
+        if query:
+            rows=[s for s in rows if query in (' '.join((str(s['set_num']),str(s['name']),str(s.get('theme_name') or ''),str(self.feature_top_theme(s.get('theme_id')))))).casefold()]
         if not rows:
             self.sets_grid.addWidget(_lbl('Колекцията е празна. Добави първия комплект през „Търсене“.'));return
         categories=defaultdict(list)
@@ -314,7 +317,7 @@ class Features21:
             head.addStretch()
             head.addWidget(_btn('Разгъни' if name in self.theme_collapsed else 'Сгъни',lambda checked=False,n=name:self.feature_toggle_group(n)))
             col.addLayout(head)
-            if name not in self.theme_collapsed:
+            if query or name not in self.theme_collapsed:
                 cards=QGridLayout();cards.setSpacing(15)
                 available=max(300,self.sets_scroll.viewport().width()-75)
                 columns=max(1,min(5,available//260))
@@ -382,7 +385,9 @@ class Features21:
         self.rev_num=QLineEdit();self.rev_num.setPlaceholderText('Номер')
         self.rev_desc=QLineEdit();self.rev_desc.setPlaceholderText('Описание / размер (2x4)')
         self.rev_color=QLineEdit();self.rev_color.setPlaceholderText('Цвят')
-        for f in (self.rev_num,self.rev_desc,self.rev_color):filters.addWidget(f)
+        for f in (self.rev_num,self.rev_desc,self.rev_color):
+            filters.addWidget(f)
+            f.returnPressed.connect(self.feature_reverse_search)
         filters.addWidget(_btn('Търси',self.feature_reverse_search));v.addLayout(filters)
         self.rev_scroll=QScrollArea();self.rev_scroll.setWidgetResizable(True)
         holder=QWidget();self.rev_host=holder;self.rev_grid=QVBoxLayout(holder);self.rev_scroll.setWidget(holder);v.addWidget(self.rev_scroll)
